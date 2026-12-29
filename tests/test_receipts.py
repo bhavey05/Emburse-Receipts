@@ -192,7 +192,29 @@ class SetupTest(ReceiptsTest):
     def test_plist_runs_auto_send_with_the_given_python(self):
         plist = plistlib.loads(receipts.build_plist("/usr/bin/python3", Path("/x/receipts.py"), None, Path("/x/log"), None))
         self.assertEqual(plist["ProgramArguments"], ["/usr/bin/python3", "/x/receipts.py", "auto", "--send"])
+        self.assertEqual(plist["StartInterval"], 300)
         self.assertNotIn("RECEIPTS_CLAUDE_BIN", plist["EnvironmentVariables"])
+
+
+class LoginWatchTest(ReceiptsTest):
+    def test_waits_until_chrome_cookies_change_or_day_passes(self):
+        now = datetime(2026, 12, 26, 10, 5)
+        state = {"waiting_for_login": {"tmobile": {"cookie_access": 100, "at": "2026-12-26T10:00:00"}}}
+        with mock.patch.object(receipts, "_chrome_cookie_access", return_value=100):
+            self.assertTrue(receipts._provider_needs_login("tmobile", state, now))
+            self.assertFalse(receipts._provider_needs_login("classpass", state, now))
+            self.assertFalse(receipts._provider_needs_login("tmobile", state, datetime(2026, 12, 27, 10, 0)))
+        with mock.patch.object(receipts, "_chrome_cookie_access", return_value=200):
+            self.assertFalse(receipts._provider_needs_login("tmobile", state, now))
+
+    def test_update_login_wait_records_and_clears(self):
+        state = {}
+        errors = {("T-Mobile", f"T-Mobile {receipts.TMOBILE_REJECTED} (401)"): ["2026-12"]}
+        with mock.patch.object(receipts, "_chrome_cookie_access", return_value=555):
+            receipts._update_login_wait(state, errors, {"tmobile"}, datetime(2026, 12, 26, 10, 0))
+        self.assertEqual(state["waiting_for_login"]["tmobile"]["cookie_access"], 555)
+        receipts._update_login_wait(state, {}, {"tmobile"}, datetime(2026, 12, 26, 17, 15))
+        self.assertNotIn("waiting_for_login", state)
 
 
 class ClassPassAuthTest(unittest.TestCase):

@@ -91,6 +91,8 @@ CHROME_USER_AGENT = (
 
 LAUNCH_LABEL = "com.emburse-receipts.auto"
 LAUNCH_PLIST = Path(f"~/Library/LaunchAgents/{LAUNCH_LABEL}.plist").expanduser()
+LAUNCH_INTERVAL_SECONDS = 300
+LOGIN_RETRY_INTERVAL = timedelta(days=1)
 ALERT_EMAIL_INTERVAL = timedelta(days=7)
 DEFAULT_AUTO_PROVIDERS = ["tmobile", "classpass"]
 # Providers that can tell "not issued yet" apart from a failure, so `auto` may try the current month.
@@ -99,6 +101,8 @@ TMOBILE_REJECTED = "rejected the Chrome session"
 TMOBILE_NO_BILL = "no bill for"
 TMOBILE_LOGIN_URL = "https://www.t-mobile.com/bill/summary"
 CLASSPASS_REJECTED = "ClassPass session in Chrome has expired"
+PROVIDER_HOSTS = {"tmobile": "t-mobile.com", "classpass": "classpass.com"}
+PROVIDER_REJECTED = {"tmobile": TMOBILE_REJECTED, "classpass": CLASSPASS_REJECTED}
 CLASSPASS_NO_CHARGE = "no ClassPass membership charge"
 CLASSPASS_MULTIPLE = "ClassPass membership charges in"
 # ClassPass's bot protection (Cloudflare) turns away some TLS libraries outright; seen with macOS's
@@ -661,8 +665,8 @@ def _chrome_cookie_dbs() -> list[Path]:
     return [db for db in candidates if db.exists()]
 
 
-def _chrome_cookies(host: str) -> list[tuple[str, str, bytes, str]]:
-    """Cookies for `host` and its subdomains, from the Chrome profile that used that site most recently."""
+def _chrome_cookies_with_access(host: str) -> tuple[int, list[tuple[str, str, bytes, str]]]:
+    """(latest last_access_utc, cookies) for `host` and its subdomains, from the Chrome profile that used that site most recently."""
     cookie_dbs = _chrome_cookie_dbs()
     if not cookie_dbs:
         raise FileNotFoundError(f"No Chrome Cookies DB under {CHROME_PROFILE or CHROME_DIR}")
@@ -679,7 +683,18 @@ def _chrome_cookies(host: str) -> list[tuple[str, str, bytes, str]]:
                 ).fetchall()
             if rows and max(row[4] for row in rows) > latest:
                 latest, best = max(row[4] for row in rows), [row[:4] for row in rows]
-    return best
+    return latest, best
+
+
+def _chrome_cookies(host: str) -> list[tuple[str, str, bytes, str]]:
+    return _chrome_cookies_with_access(host)[1]
+
+
+def _chrome_cookie_access(host: str) -> int | None:
+    try:
+        return _chrome_cookies_with_access(host)[0]
+    except (OSError, sqlite3.Error):
+        return None
 
 
 def _chrome_cookie_header(host_filter: str) -> str:
@@ -898,8 +913,9 @@ def send_alert_email(problems: str) -> None:
     gmail_address, gmail_app_password = gmail_credentials()
     msg = MIMEText(
         f"The scheduled receipt run couldn't finish:\n\n{problems}\n\n"
-        "Fix what it describes (usually: log in to the provider in Chrome). The next daily run retries,"
-        " or run /emburse-receipts:send pending in Claude Code.\n"
+        "Fix what it describes (usually: log in to the provider in Chrome). Once you log in, the background"
+        " job detects the new session within 5 minutes and sends the receipt automatically — or run"
+        " /emburse-receipts:send pending in Claude Code.\n"
         f"Log: {RUN_LOG}\n",
         "plain",
     )
@@ -1413,7 +1429,16 @@ def _report(errors: dict, provider: str, month: str, problem: str) -> None:
 
 
 def _fetch_with_retry(
-    provider: str, months: list[str], send: bool, ready: list, fetcher, rejected_marker: str, login_url: str, session
+    provider: str,
+    months: list[str],
+    send: bool,
+    ready: list,
+    fetcher,
+    rejected_marker: str,
+    login_url: str,
+    session,
+    *,
+    open_browser: bool = True,
 ) -> dict:
     """Fetch each month; if the browser session was rejected, open the login page, wait, and retry once.
 
@@ -1423,7 +1448,7 @@ def _fetch_with_retry(
         return _try(lambda: (month, *fetcher(month)))
 
     outcomes = {month: get(month) for month in months}
-    if send and any(rejected_marker in (problem or "") for _, problem in outcomes.values()):
+    if send and open_browser and any(rejected_marker in (problem or "") for _, problem in outcomes.values()):
         subprocess.run(["open", "-g", "-a", "Google Chrome", login_url], check=False)
         time.sleep(45)
         session.cache_clear()
@@ -1440,18 +1465,38 @@ def _fetch_with_retry(
     return failures
 
 
-def _fetch_tmobile(months: list[str], send: bool, ready: list, errors: dict) -> None:
+def _fetch_tmobile(
+    months: list[str], send: bool, ready: list, errors: dict, *, open_browser: bool = True
+) -> None:
     failures = _fetch_with_retry(
-        "tmobile", months, send, ready, tmobile_pdf, TMOBILE_REJECTED, TMOBILE_LOGIN_URL, _tmobile_session
+        "tmobile",
+        months,
+        send,
+        ready,
+        tmobile_pdf,
+        TMOBILE_REJECTED,
+        TMOBILE_LOGIN_URL,
+        _tmobile_session,
+        open_browser=open_browser,
     )
     for month, problem in failures.items():
         _report(errors, "tmobile", month, problem)
 
 
-def _fetch_classpass(months: list[str], send: bool, ready: list, errors: dict) -> list[str]:
+def _fetch_classpass(
+    months: list[str], send: bool, ready: list, errors: dict, *, open_browser: bool = True
+) -> list[str]:
     """Fetches via the Chrome session's API; returns the months that need (or would need) the Claude-in-Chrome fallback."""
     failures = _fetch_with_retry(
-        "classpass", months, send, ready, classpass_pdf, CLASSPASS_REJECTED, CLASSPASS_CHARGES_URL, _classpass_session
+        "classpass",
+        months,
+        send,
+        ready,
+        classpass_pdf,
+        CLASSPASS_REJECTED,
+        CLASSPASS_CHARGES_URL,
+        _classpass_session,
+        open_browser=open_browser,
     )
     fallback = [
         month
@@ -1536,23 +1581,56 @@ def secure_log() -> None:
         pass
 
 
+def _provider_needs_login(provider: str, state: dict, now: datetime | None = None) -> bool:
+    entry = (state.get("waiting_for_login") or {}).get(provider)
+    host = PROVIDER_HOSTS.get(provider)
+    if not entry or not host:
+        return False
+    now = now or datetime.now()
+    if now - datetime.fromisoformat(entry["at"]) >= LOGIN_RETRY_INTERVAL:
+        return False
+    return _chrome_cookie_access(host) == entry.get("cookie_access")
+
+
+def _update_login_wait(state: dict, errors: dict, attempted: set[str], now: datetime | None = None) -> None:
+    waiting = dict(state.get("waiting_for_login") or {})
+    now_iso = (now or datetime.now()).isoformat(timespec="seconds")
+    for provider in attempted:
+        marker = PROVIDER_REJECTED.get(provider)
+        label = PROVIDERS[provider]
+        rejected = bool(marker) and any(lbl == label and marker in problem for lbl, problem in errors)
+        if rejected:
+            waiting[provider] = {"cookie_access": _chrome_cookie_access(PROVIDER_HOSTS[provider]), "at": now_iso}
+        else:
+            waiting.pop(provider, None)
+    if waiting:
+        state["waiting_for_login"] = waiting
+    else:
+        state.pop("waiting_for_login", None)
+
+
 def auto(args: argparse.Namespace) -> None:
     state = read_json(AUTO_STATE_PATH)
+    now = datetime.now()
     if args.send:
         secure_log()
-        print(f"=== auto --send {datetime.now():%Y-%m-%d %H:%M} ===", flush=True)
         refresh_from_plugin(state)
     if not get_auto_since():
         sys.exit("auto_since isn't set. Run: receipts.py config --auto-since YYYY-MM (earliest month to submit)")
     if args.send and not args.now:
-        # Daily runs are cheap: going by the local send log, most days there's nothing to do (and no network use).
-        due, waiting = pending_receipts(load_sent_log())
+        due, waiting = pending_receipts(load_sent_log(), now)
         if not due:
-            print("Nothing due." + (f" Not expected yet: {_describe_waiting(waiting)}." if waiting else ""))
-            state["last_run"] = state["last_success"] = datetime.now().isoformat(timespec="seconds")
+            state.pop("waiting_for_login", None)
+            if state.get("last_run", "")[:10] != now.strftime("%Y-%m-%d"):
+                print(f"=== auto --send {now:%Y-%m-%d %H:%M} ===", flush=True)
+                print("Nothing due." + (f" Not expected yet: {_describe_waiting(waiting)}." if waiting else ""))
+            state["last_run"] = state["last_success"] = now.isoformat(timespec="seconds")
             write_json(AUTO_STATE_PATH, state)
             return
+        if not any(not _provider_needs_login(provider, state, now) for provider, _ in due):
+            return
     if args.send:
+        print(f"=== auto --send {now:%Y-%m-%d %H:%M} ===", flush=True)
         wait_for_network()
 
     try:
@@ -1568,6 +1646,8 @@ def auto(args: argparse.Namespace) -> None:
 def _auto_run(args: argparse.Namespace, state: dict) -> bool:
     """Returns True if anything went wrong."""
     errors: dict = {}
+    now = datetime.now()
+    previously_waiting = set((state.get("waiting_for_login") or {}).keys())
 
     def finish(success: bool) -> bool:
         if args.send:
@@ -1586,27 +1666,34 @@ def _auto_run(args: argparse.Namespace, state: dict) -> bool:
             notify(f"Needs attention: {problem} (see {RUN_LOG})")
         return finish(False)
 
-    due, waiting = pending_receipts(load_sent_log())
+    due, waiting = pending_receipts(load_sent_log(), now)
     if args.now:
         due, waiting = due + [(provider, month) for provider, month, _ in waiting], []
+    elif args.send:
+        due = [(provider, month) for provider, month in due if not _provider_needs_login(provider, state, now)]
     print(f"Auto providers: {', '.join(get_auto_providers())}; months {get_auto_since()} through {this_month()}.")
     if waiting:
         print(f"Not expected yet (--now tries anyway): {_describe_waiting(waiting)}")
     if not due:
         print("Nothing due.")
+        if args.send and not state.get("waiting_for_login"):
+            state.pop("waiting_for_login", None)
         return finish(True)
     print("Due: " + "; ".join(f"{PROVIDERS[p]} {m}" for p, m in due))
 
     ready: list = []
     need_browser: list[str] = []
+    attempted: set[str] = set()
     for provider in get_auto_providers():
         months = [m for p, m in due if p == provider]
         if not months:
             continue
+        attempted.add(provider)
+        open_browser = provider not in previously_waiting
         if provider == "tmobile":
-            _fetch_tmobile(months, args.send, ready, errors)
+            _fetch_tmobile(months, args.send, ready, errors, open_browser=open_browser)
         elif provider == "classpass":
-            need_browser = _fetch_classpass(months, args.send, ready, errors)
+            need_browser = _fetch_classpass(months, args.send, ready, errors, open_browser=open_browser)
         else:
             for month in months:
                 _attempt(ready, errors, provider, month, lambda: (month, *FETCHERS[provider](month)))
@@ -1625,6 +1712,7 @@ def _auto_run(args: argparse.Namespace, state: dict) -> bool:
         return bool(errors)
 
     sent, _ = deliver(ready, errors)
+    _update_login_wait(state, errors, attempted)
     if errors:
         print_problems(errors)
     if sent:
@@ -1672,7 +1760,7 @@ def build_plist(python: str, script: Path, claude: str | None, log_path: Path, r
         {
             "Label": LAUNCH_LABEL,
             "ProgramArguments": [python, str(script), "auto", "--send"],
-            "StartCalendarInterval": {"Hour": 10, "Minute": 0},
+            "StartInterval": LAUNCH_INTERVAL_SECONDS,
             "RunAtLoad": True,
             "StandardOutPath": str(log_path),
             "StandardErrorPath": str(log_path),
@@ -1711,9 +1799,9 @@ def schedule(args: argparse.Namespace) -> None:
             sys.exit(f"launchctl bootstrap failed: {result.stderr.strip()}")
         print(f"Installed {LAUNCH_PLIST}")
         print(
-            "It runs now (RunAtLoad), then daily at 10:00 and at each login. A run sends whatever is due: unsent"
-            " past months, plus this month's receipt once its usual issue day has come. Problems are reported by"
-            f" notification and by email to yourself. Logs: {RUN_LOG}"
+            "It runs now (RunAtLoad), then every 5 minutes and at each login (silent when nothing is due). A run"
+            " sends whatever is due — and if a provider needs a fresh Chrome login, it catches your login within"
+            f" 5 minutes and sends automatically. Problems are reported by notification and email. Logs: {RUN_LOG}"
         )
     elif args.action == "uninstall":
         _launchctl("bootout", target)
@@ -1736,7 +1824,9 @@ def schedule(args: argparse.Namespace) -> None:
             print(f"Plugin script: {plugin} ({'matches' if same else 'differs from'} the scheduled copy)")
         print(f"Last run: {state.get('last_run', 'never')}")
         print(f"Last success: {state.get('last_success', 'never')}")
-        print("Checks: daily at 10:00 and at login")
+        print("Checks: every 5 minutes and at login (silent when nothing is due)")
+        if state.get("waiting_for_login"):
+            print("Waiting for Chrome login: " + ", ".join(PROVIDERS[p] for p in state["waiting_for_login"]))
         if get_auto_since():
             due, waiting = pending_receipts(load_sent_log())
             print("Due now: " + ("; ".join(f"{PROVIDERS[p]} {m}" for p, m in due) or "nothing"))
