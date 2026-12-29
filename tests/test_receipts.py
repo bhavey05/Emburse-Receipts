@@ -1,7 +1,9 @@
 """Offline tests for the logic that decides what gets sent. Run: python3 -m unittest discover -s tests"""
 
 import atexit
+import base64
 import importlib.util
+import json
 import os
 import plistlib
 import shutil
@@ -191,6 +193,28 @@ class SetupTest(ReceiptsTest):
         plist = plistlib.loads(receipts.build_plist("/usr/bin/python3", Path("/x/receipts.py"), None, Path("/x/log"), None))
         self.assertEqual(plist["ProgramArguments"], ["/usr/bin/python3", "/x/receipts.py", "auto", "--send"])
         self.assertNotIn("RECEIPTS_CLAUDE_BIN", plist["EnvironmentVariables"])
+
+
+class ClassPassAuthTest(unittest.TestCase):
+    def jwt(self, claims):
+        payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+        return f"hdr.{payload}.sig"
+
+    def test_extracts_bearer_jwt_and_sub(self):
+        token = self.jwt({"sub": "44618697"})
+        page = f'{{"loggedIn":true,"accessToken":"{token}"}}'
+        self.assertEqual(receipts._classpass_auth(page), ("Authorization", f"Bearer {token}", "44618697"))
+
+    def test_falls_back_to_legacy_token_and_user_id(self):
+        page = '{"loggedIn":true,"token":"deadbeef01","userId":"12345"}'
+        self.assertEqual(receipts._classpass_auth(page), ("CP-Authorization", "Token deadbeef01", "12345"))
+
+    def test_rejects_logged_out_or_bad_jwt(self):
+        token = self.jwt({"sub": "44618697"})
+        self.assertIsNone(receipts._classpass_auth(f'{{"loggedIn":false,"accessToken":"{token}"}}'))
+        self.assertIsNone(receipts._classpass_auth('{"loggedIn":true,"accessToken":"not-a-jwt"}'))
+        bad_sub = self.jwt({"sub": "not-digits"})
+        self.assertIsNone(receipts._classpass_auth(f'{{"loggedIn":true,"accessToken":"{bad_sub}"}}'))
 
 
 if __name__ == "__main__":

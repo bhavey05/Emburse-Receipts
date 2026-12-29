@@ -22,6 +22,7 @@ Standard library only; receipts are rendered with the installed Google Chrome.
 from __future__ import annotations
 
 import argparse
+import base64
 import calendar
 import email
 import fcntl
@@ -528,6 +529,28 @@ def _classpass_session() -> tuple[dict, list[dict]] | ReceiptError:
         return error
 
 
+def _classpass_auth(page: str) -> tuple[str, str, str] | None:
+    if not re.search(r'"loggedIn"\s*:\s*true', page):
+        return None
+    access_token = re.search(r'"accessToken"\s*:\s*"([^"]+)"', page)
+    if access_token:
+        parts = access_token.group(1).split(".")
+        if len(parts) >= 2:
+            try:
+                padded = parts[1] + "=" * (-len(parts[1]) % 4)
+                claims = json.loads(base64.urlsafe_b64decode(padded))
+            except (ValueError, json.JSONDecodeError):
+                claims = {}
+            sub = str(claims.get("sub") or "")
+            if sub.isdigit():
+                return "Authorization", f"Bearer {access_token.group(1)}", sub
+    token = re.search(r'"token"\s*:\s*"([0-9a-fA-F]+)"', page)
+    user_id = re.search(r'"userId"\s*:\s*"?(\d+)"?', page)
+    if token and user_id:
+        return "CP-Authorization", f"Token {token.group(1)}", user_id.group(1)
+    return None
+
+
 def _classpass_login() -> tuple[dict, list[dict]]:
     try:
         cookie_header = _chrome_cookie_header("classpass.com")
@@ -541,20 +564,20 @@ def _classpass_login() -> tuple[dict, list[dict]]:
             " Run this with a Python built on OpenSSL 3 (e.g. `brew install python`, then use that python3)"
         )
     page = body.decode("utf-8", "replace")
-    token = re.search(r'"token"\s*:\s*"([0-9a-fA-F]+)"', page)
-    user_id = re.search(r'"userId"\s*:\s*"?(\d+)"?', page)
-    if status != 200 or not re.search(r'"loggedIn"\s*:\s*true', page) or not token or not user_id:
+    auth = _classpass_auth(page) if status == 200 else None
+    if not auth:
         raise _classpass_expired()
+    auth_header, auth_value, user_id = auth
 
     headers = {
-        "CP-Authorization": f"Token {token.group(1)}",
+        auth_header: auth_value,
         "Content-Type": "application/json",
         "Accept": "application/json",
         "Cookie": cookie_header,
         "User-Agent": CHROME_USER_AGENT,
         "Referer": CLASSPASS_CHARGES_URL,
     }
-    status, _, body = _get(f"{CLASSPASS_API}/bff/v1/users/{user_id.group(1)}/billing_history", headers)
+    status, _, body = _get(f"{CLASSPASS_API}/bff/v1/users/{user_id}/billing_history", headers)
     if status == 401:
         raise _classpass_expired()
     if status != 200:
